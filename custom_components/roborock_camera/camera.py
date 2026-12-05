@@ -8,6 +8,7 @@ the vacuum.
 import asyncio
 import json
 import logging
+import time
 from base64 import b64decode
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,9 +39,9 @@ _LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 1
 
-_SDP_POLL_ATTEMPTS = 120
-_SDP_POLL_DELAY = 0.25
-_ICE_POLL_ATTEMPTS = 20
+_SDP_POLL_ATTEMPTS = 300
+_SDP_POLL_DELAY = 0.1
+_ICE_POLL_ATTEMPTS = 120
 _ICE_POLL_DELAY = 0.25
 _TURN_POLL_ATTEMPTS = 8
 _VIDEO_QUALITY = "HD"
@@ -156,6 +157,8 @@ class RoborockLiveCamera(CoordinatorEntity[RoborockDataUpdateCoordinator], Camer
         self._negotiate_lock = asyncio.Lock()
         self._removed = False
         self._last_signal = "none"
+        # True while the vacuum may still hold a preview started by this entity
+        self._preview_active = False
 
     async def async_added_to_hass(self) -> None:
         """Fetch TURN credentials so the first viewer can relay media."""
@@ -253,7 +256,11 @@ class RoborockLiveCamera(CoordinatorEntity[RoborockDataUpdateCoordinator], Camer
         pin_hash: str,
     ) -> None:
         """Wake the vacuum, start the preview, and publish the answer."""
-        await self._stop_preview()
+        started = time.monotonic()
+        if self._preview_active:
+            # Only release a preview this entity may still hold: each command
+            # is a cloud round trip, and an idle stop only delays the video
+            await self._stop_preview()
         try:
             await self._send(RoborockCommand.APP_WAKEUP_ROBOT)
         except HomeAssistantError:
@@ -261,28 +268,32 @@ class RoborockLiveCamera(CoordinatorEntity[RoborockDataUpdateCoordinator], Camer
         self._raise_if_inactive(session_id, session)
         await self._send(RoborockCommand.CHECK_HOMESEC_PASSWORD, {"password": pin_hash})
         self._raise_if_inactive(session_id, session)
+        # START_CAMERA_PREVIEW carries the quality, so no separate
+        # SWITCH_VIDEO_QUALITY round trip is needed before it
+        preview_params = {
+            "client_id": session_id,
+            "quality": _VIDEO_QUALITY,
+            "password": pin_hash,
+        }
         try:
-            await self._send(
-                RoborockCommand.SWITCH_VIDEO_QUALITY,
-                {"quality": _VIDEO_QUALITY},
-            )
+            await self._send(RoborockCommand.START_CAMERA_PREVIEW, preview_params)
         except HomeAssistantError:
-            _LOGGER.debug("Vacuum did not change video quality", exc_info=True)
-        self._raise_if_inactive(session_id, session)
-        await self._send(
-            RoborockCommand.START_CAMERA_PREVIEW,
-            {
-                "client_id": session_id,
-                "quality": _VIDEO_QUALITY,
-                "password": pin_hash,
-            },
-        )
+            # A preview left over from before a restart blocks a new one:
+            # release it once and try again
+            _LOGGER.debug("Retrying the preview after a stop", exc_info=True)
+            await self._stop_preview()
+            self._raise_if_inactive(session_id, session)
+            await self._send(RoborockCommand.START_CAMERA_PREVIEW, preview_params)
         session.preview_started = True
+        self._preview_active = True
+        _LOGGER.debug(
+            "Preview started on %s after %.1fs", self.entity_id, time.monotonic() - started
+        )
         self._raise_if_inactive(session_id, session)
         original_bytes = len(offer_sdp)
         offer_sdp, inline_candidates = shrink_offer(offer_sdp)
         if len(offer_sdp) != original_bytes:
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "Shrunk the browser offer for %s from %d to %d bytes",
                 self.entity_id,
                 original_bytes,
@@ -298,7 +309,11 @@ class RoborockLiveCamera(CoordinatorEntity[RoborockDataUpdateCoordinator], Camer
         self._raise_if_inactive(session_id, session)
 
         session.ready = True
-        _LOGGER.info("Received a camera answer from %s", self.entity_id)
+        _LOGGER.info(
+            "Received a camera answer from %s after %.1fs",
+            self.entity_id,
+            time.monotonic() - started,
+        )
         session.send_message(WebRTCAnswer(answer))
         await self._forward_offer_candidates(inline_candidates)
         await self._async_refresh_turn(attempts=_TURN_POLL_ATTEMPTS)
@@ -378,6 +393,9 @@ class RoborockLiveCamera(CoordinatorEntity[RoborockDataUpdateCoordinator], Camer
         except RoborockException as err:
             command_name = (
                 command.name if isinstance(command, RoborockCommand) else command
+            )
+            _LOGGER.warning(
+                "Camera command %s failed on %s: %s", command_name, self.entity_id, err
             )
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -532,6 +550,8 @@ class RoborockLiveCamera(CoordinatorEntity[RoborockDataUpdateCoordinator], Camer
             await self._send(RoborockCommand.STOP_CAMERA_PREVIEW, [])
         except HomeAssistantError:
             _LOGGER.debug("Unable to stop the vacuum camera preview", exc_info=True)
+        else:
+            self._preview_active = False
 
     def _set_streaming(self, streaming: bool) -> None:
         """Update the streaming flag once the entity is registered."""
